@@ -35,7 +35,7 @@ Creates a **Video Downloader** shortcut on your Desktop and in the Start Menu.
 ## Requirements
 
 - macOS or Windows 10/11
-- Chrome (used for YouTube authentication cookies)
+- Brave (used for YouTube authentication cookies)
 
 ## Updating
 
