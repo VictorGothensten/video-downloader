@@ -14,8 +14,11 @@ DOWNLOAD_DIR = os.path.join(BASE_DIR, 'downloads')
 COOKIE_FILE = os.path.join(BASE_DIR, 'cookies.txt')
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+import pathlib
 import shutil
+import sqlite3
 import sys
+import tempfile
 import argparse
 
 YT_DLP = shutil.which('yt-dlp') or '/opt/homebrew/bin/yt-dlp'
@@ -34,16 +37,146 @@ def cleanup_old_files():
             pass
 
 
+# Chromium-based browsers: name -> (macOS data dir, macOS keychain name, Windows data dir).
+# macOS dirs are relative to ~/Library/Application Support.
+CHROMIUM_BROWSERS = {
+    'Chrome': ('Google/Chrome', 'Chrome', r'%LOCALAPPDATA%\Google\Chrome\User Data'),
+    'Chrome Beta': ('Google/Chrome Beta', 'Chrome', r'%LOCALAPPDATA%\Google\Chrome Beta\User Data'),
+    'Chrome Canary': ('Google/Chrome Canary', 'Chrome', r'%LOCALAPPDATA%\Google\Chrome SxS\User Data'),
+    'Chromium': ('Chromium', 'Chromium', r'%LOCALAPPDATA%\Chromium\User Data'),
+    'Brave': ('BraveSoftware/Brave-Browser', 'Brave', r'%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data'),
+    'Edge': ('Microsoft Edge', 'Microsoft Edge', r'%LOCALAPPDATA%\Microsoft\Edge\User Data'),
+    'Vivaldi': ('Vivaldi', 'Vivaldi', r'%LOCALAPPDATA%\Vivaldi\User Data'),
+    'Opera': ('com.operasoftware.Opera', 'Opera', r'%APPDATA%\Opera Software\Opera Stable'),
+    'Opera GX': ('com.operasoftware.OperaGX', 'Opera', r'%APPDATA%\Opera Software\Opera GX Stable'),
+    'Arc': ('Arc/User Data', 'Arc', None),
+    'Dia': ('Dia/User Data', 'Dia', None),
+    'Comet': ('Comet', 'Comet', r'%LOCALAPPDATA%\Perplexity\Comet\User Data'),
+    'Whale': ('Naver/Whale', 'Whale', r'%LOCALAPPDATA%\Naver\Naver Whale\User Data'),
+}
+
+# state: pending | ok | blocked | failed | none
+cookie_status = {'state': 'pending', 'browser': None}
+cookie_lock = threading.Lock()
+
+
+def browser_data_dir(name):
+    mac_dir, _, win_dir = CHROMIUM_BROWSERS[name]
+    if sys.platform == 'darwin':
+        return os.path.join(os.path.expanduser('~/Library/Application Support'), mac_dir)
+    if sys.platform == 'win32' and win_dir:
+        return os.path.expandvars(win_dir)
+    return None
+
+
+def inspect_cookie_db(path):
+    """Return (row count, has YouTube login). Names are not encrypted, so this needs no keychain access."""
+    uri = pathlib.Path(path).as_uri() + '?mode=ro&immutable=1'
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        rows = db.execute('SELECT COUNT(*) FROM cookies').fetchone()[0]
+        login = db.execute(
+            "SELECT COUNT(*) FROM cookies WHERE host_key = '.youtube.com' AND name = 'LOGIN_INFO'"
+        ).fetchone()[0]
+        return rows, bool(login)
+    finally:
+        db.close()
+
+
+def find_browser_profiles():
+    """Find the best profile per installed browser, best browser first.
+
+    Profiles signed in to YouTube win, then the most recently used.
+    Returns (candidates, names of browsers the OS would not let us read).
+    """
+    candidates, blocked = [], []
+    for name in CHROMIUM_BROWSERS:
+        base = browser_data_dir(name)
+        if not base or not os.path.isdir(base):
+            continue
+        profiles = []
+        try:
+            for profile in [base] + [os.path.join(base, d) for d in os.listdir(base)]:
+                for db in (os.path.join(profile, 'Network', 'Cookies'), os.path.join(profile, 'Cookies')):
+                    if not os.path.isfile(db):
+                        continue
+                    try:
+                        rows, login = inspect_cookie_db(db)
+                    except sqlite3.Error:
+                        rows, login = None, False  # Locked or unreadable: still worth a try
+                    if rows != 0:
+                        profiles.append({
+                            'browser': name, 'base': base, 'profile': profile,
+                            'rows': rows, 'rank': (login, os.path.getmtime(db)),
+                        })
+                    break
+        except PermissionError:
+            blocked.append(name)
+            continue
+        if profiles:
+            candidates.append(max(profiles, key=lambda p: p['rank']))
+    candidates.sort(key=lambda p: p['rank'], reverse=True)
+    return candidates, blocked
+
+
+def extract_cookies(candidate):
+    """Decrypt a profile's cookies with yt-dlp, also for browsers its CLI has no name for."""
+    from yt_dlp import cookies as ytc
+
+    settings = {
+        'browser_dir': candidate['base'],
+        'keyring_name': CHROMIUM_BROWSERS[candidate['browser']][1],
+        'supports_profiles': candidate['profile'] != candidate['base'],
+    }
+    original = ytc._get_chromium_based_browser_settings
+    ytc._get_chromium_based_browser_settings = lambda _name: dict(settings)
+    try:
+        return ytc.extract_cookies_from_browser('chrome', candidate['profile'])
+    finally:
+        ytc._get_chromium_based_browser_settings = original
+
+
+def save_cookies(jar):
+    """Replace the cookie file in one step, readable only by the current user."""
+    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, prefix='cookies-')
+    os.close(fd)
+    try:
+        jar.save(tmp)
+        os.replace(tmp, COOKIE_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def refresh_cookies():
-    """Re-export cookies from Brave. Call before each session."""
-    cmd = [
-        YT_DLP,
-        '--cookies-from-browser', 'brave',
-        '--cookies', COOKIE_FILE,
-        '--skip-download',
-        'https://www.youtube.com',
-    ]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    """Export cookies from the best Chromium-based browser found. Returns the new status."""
+    with cookie_lock:
+        candidates, blocked = find_browser_profiles()
+        for candidate in candidates:
+            try:
+                jar = extract_cookies(candidate)
+            except PermissionError:
+                blocked.append(candidate['browser'])
+                continue
+            except Exception as e:
+                print(f"  Could not read cookies from {candidate['browser']}: {e}", flush=True)
+                continue
+            # When decryption fails only a few unencrypted cookies come through
+            if len(jar) == 0 or len(jar) * 2 < (candidate['rows'] or 0):
+                print(f"  Could not decrypt cookies from {candidate['browser']}.", flush=True)
+                continue
+            save_cookies(jar)
+            cookie_status.update(state='ok', browser=candidate['browser'])
+            break
+        else:
+            if blocked:
+                cookie_status.update(state='blocked', browser=', '.join(blocked))
+            elif candidates:
+                cookie_status.update(state='failed', browser=', '.join(c['browser'] for c in candidates))
+            else:
+                cookie_status.update(state='none', browser=None)
+        print(f"  Cookies: {cookie_status['state']} ({cookie_status['browser']})", flush=True)
+        return dict(cookie_status)
 
 
 def estimate_size(tbr, duration):
@@ -335,12 +468,16 @@ def get_file(task_id):
     )
 
 
+@app.route('/api/cookies')
+def cookies_status_endpoint():
+    return jsonify({**cookie_status, 'platform': sys.platform})
+
+
 @app.route('/api/refresh-cookies', methods=['POST'])
 def refresh_cookies_endpoint():
-    """Manually refresh cookies from Brave."""
+    """Manually refresh cookies from the browser."""
     try:
-        refresh_cookies()
-        return jsonify({'status': 'ok'})
+        return jsonify({**refresh_cookies(), 'platform': sys.platform})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -353,12 +490,10 @@ if __name__ == '__main__':
     # Refresh cookies in background on startup
     def _startup_cookies():
         try:
-            if not os.path.exists(COOKIE_FILE):
-                print('  Exporting cookies from Brave...')
             refresh_cookies()
-            print('  Cookies ready.')
-        except Exception:
-            print('  Cookie export skipped (Brave may not be available).')
+        except Exception as e:
+            cookie_status.update(state='failed', browser=None)
+            print(f'  Cookie export failed: {e}', flush=True)
 
     threading.Thread(target=_startup_cookies, daemon=True).start()
 
