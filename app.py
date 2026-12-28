@@ -35,10 +35,10 @@ def cleanup_old_files():
 
 
 def refresh_cookies():
-    """Re-export cookies from Chrome. Call before each session."""
+    """Re-export cookies from Brave. Call before each session."""
     cmd = [
         YT_DLP,
-        '--cookies-from-browser', 'chrome',
+        '--cookies-from-browser', 'brave',
         '--cookies', COOKIE_FILE,
         '--skip-download',
         'https://www.youtube.com',
@@ -53,7 +53,7 @@ def estimate_size(tbr, duration):
 
 
 def format_selector_string(height):
-    return f'best[height<={height}][ext=mp4]/best[height<={height}]/bestvideo[height<={height}]+bestaudio/best'
+    return f'bestvideo[height<={height}]+bestaudio/best[height<={height}]/best'
 
 
 def run_ytdlp_json(url):
@@ -63,7 +63,6 @@ def run_ytdlp_json(url):
         '--dump-json',
         '--no-download',
         '--cookies', COOKIE_FILE,
-        '--extractor-args', 'youtube:player_client=web',
         url,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -198,7 +197,6 @@ def download_worker(task_id, data):
             '--audio-quality', '0',
             '-o', output_template,
             '--cookies', COOKIE_FILE,
-            '--extractor-args', 'youtube:player_client=web',
             '--newline',
             url,
         ]
@@ -206,10 +204,10 @@ def download_worker(task_id, data):
         cmd = [
             YT_DLP,
             '-f', format_string,
+            '-S', 'res,vcodec:h264,acodec:aac',
             '-o', output_template,
             '--merge-output-format', 'mp4',
             '--cookies', COOKIE_FILE,
-            '--extractor-args', 'youtube:player_client=web',
             '--newline',
             url,
         ]
@@ -339,7 +337,7 @@ def get_file(task_id):
 
 @app.route('/api/refresh-cookies', methods=['POST'])
 def refresh_cookies_endpoint():
-    """Manually refresh cookies from Chrome."""
+    """Manually refresh cookies from Brave."""
     try:
         refresh_cookies()
         return jsonify({'status': 'ok'})
@@ -356,11 +354,11 @@ if __name__ == '__main__':
     def _startup_cookies():
         try:
             if not os.path.exists(COOKIE_FILE):
-                print('  Exporting cookies from Chrome...')
+                print('  Exporting cookies from Brave...')
             refresh_cookies()
             print('  Cookies ready.')
         except Exception:
-            print('  Cookie export skipped (Chrome may not be available).')
+            print('  Cookie export skipped (Brave may not be available).')
 
     threading.Thread(target=_startup_cookies, daemon=True).start()
 
