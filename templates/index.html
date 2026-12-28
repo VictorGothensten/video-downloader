@@ -21,6 +21,10 @@
                 <button class="btn btn-primary" id="fetch-btn" onclick="fetchInfo()">Fetch</button>
             </div>
             <div id="input-error" class="error-msg hidden"></div>
+            <div id="cookie-note" class="cookie-note hidden">
+                <span id="cookie-text"></span>
+                <button id="cookie-retry" class="link-btn hidden" onclick="retryCookies()">Try again</button>
+            </div>
         </div>
 
         <!-- Loading -->
@@ -162,6 +166,45 @@ function createFormatRow(label, sizeText, onClickFn) {
     row.appendChild(btn);
     return row;
 }
+
+// Browser cookies are only needed for videos that require sign-in
+function showCookieStatus(c) {
+    var b = c.browser || 'your browser';
+    var text = {
+        ok: 'Using cookies from ' + b + '.',
+        blocked: c.platform === 'darwin'
+            ? 'macOS blocks access to ' + b + '. Public videos still work. For videos that need sign-in, allow Video Downloader in System Settings > Privacy & Security > Full Disk Access, then reopen the app.'
+            : 'No permission to read cookies from ' + b + '. Public videos still work.',
+        failed: 'Could not read cookies from ' + b + '. Public videos still work.',
+        none: 'No Chromium-based browser found. Public videos still work.',
+    }[c.state] || '';
+    document.getElementById('cookie-text').textContent = text;
+    document.getElementById('cookie-retry').classList.toggle('hidden', c.state === 'ok');
+    document.getElementById('cookie-note').classList.toggle('hidden', !text);
+}
+
+async function loadCookieStatus() {
+    try {
+        var c = await (await fetch('/api/cookies')).json();
+        showCookieStatus(c);
+        if (c.state === 'pending') setTimeout(loadCookieStatus, 1000);
+    } catch (e) {
+        // The note is optional
+    }
+}
+
+async function retryCookies() {
+    document.getElementById('cookie-text').textContent = 'Reading browser cookies...';
+    document.getElementById('cookie-retry').classList.add('hidden');
+    try {
+        var c = await (await fetch('/api/refresh-cookies', {method: 'POST'})).json();
+        showCookieStatus(c.error ? {state: 'failed'} : c);
+    } catch (e) {
+        showCookieStatus({state: 'failed'});
+    }
+}
+
+loadCookieStatus();
 
 // Auto-fetch on paste
 document.getElementById('url-input').addEventListener('paste', function() {

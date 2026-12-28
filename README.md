@@ -35,7 +35,9 @@ Creates a **Video Downloader** shortcut on your Desktop and in the Start Menu.
 ## Requirements
 
 - macOS or Windows 10/11
-- Brave (used for YouTube authentication cookies)
+- A Chromium-based browser for videos that need sign-in (optional): Chrome, Brave, Edge, Vivaldi, Opera, Opera GX, Arc, Dia, Comet, Whale or Chromium. The app picks the one signed in to YouTube, otherwise the most recently used.
+
+On macOS, the app may need Full Disk Access (System Settings > Privacy & Security) to read browser cookies. They are stored unencrypted in `~/.video-downloader/cookies.txt`; do not share that file.
 
 ## Updating
 
